@@ -1,0 +1,10 @@
+﻿.venv/
+__pycache__/
+*.pyc
+*.onnx
+main_*.py
+.env
+*.log
+recordings/
+captures/
+.vscode/
