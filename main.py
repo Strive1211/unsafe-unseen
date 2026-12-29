@@ -1,4 +1,6 @@
-import time
+﻿import time
+import threading
+import queue
 from collections import deque
 import tkinter as tk
 
@@ -11,6 +13,7 @@ from broadcast_buffer import BroadcastBuffer
 from classifier import NSFWClassifier
 from tracking import Region, padded_box
 from person_detector import PersonDetector, affected_faces
+from screen_identity import analyze_displays
 
 
 UNSAFE_CLASSES = {
@@ -18,12 +21,13 @@ UNSAFE_CLASSES = {
     "FEMALE_GENITALIA_EXPOSED", "BUTTOCKS_EXPOSED", "ANUS_EXPOSED"
 }
 IDENTITY_PROTECTION = True
+SCREEN_TEST_MODE = True
 CLASSIFIER_THRESHOLD = 0.65
 DELAY = 1.0
 LOOKBACK = 0.6
 
 
-def locate(detections, frame, person_detector):
+def locate(detections, frame, person_detector, detector):
     height, width = frame.shape[:2]
     sensitive, sensitive_raw = [], []
     faces, faces_raw = [], []
@@ -44,6 +48,31 @@ def locate(detections, frame, person_detector):
             if raw_box and box:
                 faces_raw.append(raw_box)
                 faces.append(Region("FACE", box))
+
+    if SCREEN_TEST_MODE:
+
+        if not person_detector:
+            return sensitive, len(sensitive), 0, "idle"
+
+        people, screens = person_detector.predict(
+            frame, include_screens=True
+        )
+
+        sensitive, selected = analyze_displays(
+            frame,
+            sensitive,
+            sensitive_raw,
+            screens,
+            detector,
+            UNSAFE_CLASSES
+        )
+
+        return (
+            sensitive + selected,
+            len(sensitive),
+            len(selected),
+            f"Screens: {len(screens)}"
+        )
 
     # Avoid third-model inference when it cannot change the output.
     if not person_detector or not sensitive or not faces:
@@ -99,53 +128,181 @@ def main():
         widget.configure(image=image,text="")
         widget.image=image
 
+    jobs = queue.Queue(maxsize=1)
+    results = queue.Queue()
+    stop = threading.Event()
+
+    capture_times = deque(maxlen=30)
+    analysis_times = deque(maxlen=30)
+    output_times = deque(maxlen=30)
+
+    latest_report = None
+    late_results = 0
+
+    def rate(history):
+
+        if len(history) < 2:
+            return 0.0
+
+        return (len(history)-1) / max(
+            history[-1]-history[0], 0.001
+        )
+
+    def inference_worker():
+
+        while not stop.is_set():
+
+            try:
+                stamp, frame = jobs.get(timeout=0.1)
+            except queue.Empty:
+                continue
+
+            regions = []
+            count = 0
+            face_count = 0
+            unsafe = True
+            error = False
+            score = 0.0
+            latency = 0.0
+
+            try:
+                start = time.perf_counter()
+
+                detections = detector.detect(frame)
+
+                regions, count, face_count, people = locate(
+                    detections, frame, person_detector, detector
+                )
+
+                score = classifier.predict(frame)
+
+                unsafe = count > 0 or score >= CLASSIFIER_THRESHOLD
+
+                latency = (time.perf_counter()-start)*1000
+
+            except Exception as exc:
+                print("Inference error:", exc)
+                error = True
+
+            results.put((
+                stamp, regions, unsafe, error,
+                count, face_count, score, latency,
+                time.monotonic()
+            ))
+
+    worker = threading.Thread(
+        target=inference_worker,
+        daemon=True
+    )
+
+    worker.start()
+
     def update():
-        success,frame=camera.read()
-        capture_time=time.monotonic()
+
+        nonlocal latest_report, late_results
+
+        success, frame = camera.read()
+        timestamp = time.monotonic()
+
         if not success:
+
             broadcast.clear()
-            completed.clear()
-            for widget in (raw,output):
-                widget.configure(image="",text="Camera unavailable")
-                widget.image=None
-            status.configure(text="Camera unavailable",fg="#ff5555")
-            root.after(100,update)
+
+            raw.configure(image="", text="Camera unavailable")
+            output.configure(image="", text="Camera unavailable")
+
+            root.after(100, update)
             return
-        regions=[]
-        count=0
-        unsafe=True
-        error=False
+
+        capture_times.append(timestamp)
+
+        broadcast.submit_frame(frame, timestamp)
+
         try:
-            start=time.perf_counter()
-            detections=detector.detect(frame)
-            regions,count,face_count,people=locate(detections,frame,person_detector)
-            score=classifier.predict(frame)
-            latency=(time.perf_counter()-start)*1000
-            unsafe=count>0 or score>=CLASSIFIER_THRESHOLD
-        except Exception as exc:
-            error=True
-            status.configure(text=f"Inference error: {exc}",fg="#ff5555")
-        try:
-            delayed=broadcast.push(frame,capture_time,unsafe,regions,error)
-            display(raw,frame)
-            if delayed is not None:
-                display(output,delayed)
-            else:
-                output.configure(image="",text="Buffering...",fg="white")
-            completed.append(time.monotonic())
-            fps=(len(completed)-1)/max(completed[-1]-completed[0],1e-6)
-            if not error:
-                status.configure(
-                    text=f"FPS: {fps:.1f} | AI: {latency:.1f} ms | Regions: {count} | "
-                         f"Faces: {face_count} | People: {people} | NSFW: {score:.1%} | Recovered: {broadcast.recovered} | "
-                         f"Unresolved: {broadcast.unresolved} | Dropped: {broadcast.dropped}",
-                    fg="#ff5555" if unsafe or people=="error" else "#55dd88")
-        except Exception as exc:
-            status.configure(text=f"Output error: {exc}",fg="#ff5555")
-        root.after(1,update)
+            jobs.put_nowait((timestamp, frame.copy()))
+
+        except queue.Full:
+
+            try:
+                jobs.get_nowait()
+            except queue.Empty:
+                pass
+
+            try:
+                jobs.put_nowait((timestamp, frame.copy()))
+            except queue.Full:
+                pass
+
+        while True:
+
+            try:
+                report = results.get_nowait()
+            except queue.Empty:
+                break
+
+            stamp, regions, unsafe, error = report[:4]
+
+            accepted = broadcast.submit_analysis(
+                stamp, regions, unsafe, error
+            )
+
+            if not accepted:
+                late_results += 1
+
+            analysis_times.append(report[-1])
+            latest_report = report
+
+        delayed, released = broadcast.release_ready()
+
+        display(raw, frame)
+
+        if delayed is not None:
+
+            if released:
+                display(output, delayed)
+                output_times.append(time.monotonic())
+
+        else:
+
+            output.configure(
+                image="", text="Buffering...", fg="white"
+            )
+
+        details = ""
+
+        if latest_report is not None:
+
+            count = latest_report[4]
+            faces = latest_report[5]
+            score = latest_report[6]
+            latency = latest_report[7]
+
+            details = (
+                f"\nAI latency: {latency:.1f} ms | "
+                f"Regions: {count} | Faces: {faces} | "
+                f"NSFW: {score:.1%}"
+            )
+
+        status.configure(
+            text=(
+                f"Capture: {rate(capture_times):.1f} FPS | "
+                f"Output: {rate(output_times):.1f} FPS | "
+                f"AI: {rate(analysis_times):.1f} FPS"
+                + details
+                + f"\nRecovered: {broadcast.recovered} | "
+                + f"Unresolved: {broadcast.unresolved} | "
+                + f"Late results: {late_results}"
+            ),
+            fg="#55dd88"
+        )
+
+        root.after(1, update)
 
     def close():
+
+        stop.set()
         camera.release()
+        worker.join(timeout=2)
         root.destroy()
 
     root.protocol("WM_DELETE_WINDOW",close)
@@ -155,3 +312,7 @@ def main():
 
 if __name__=="__main__":
     main()
+
+
+
+

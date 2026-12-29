@@ -1,4 +1,4 @@
-"""Local YOLOX-S person detector and conservative body-to-region association.
+﻿"""Local YOLOX-S person detector and conservative body-to-region association.
 
 Model: OpenCV Zoo object_detection_yolox_2022nov.onnx (COCO).
 Inference uses the existing ONNX Runtime CUDA session configuration.
@@ -22,15 +22,15 @@ def _anchors():
 GRID, STRIDE = _anchors()
 
 
-def decode_people(output, width, height, scale, threshold=0.40, nms=0.45):
+def decode_people(output, width, height, scale, threshold=0.40, nms=0.45, class_id=0):
     """Decode the raw YOLOX output; retain class 0 (person), then suppress overlap."""
     rows = np.asarray(output)
     if rows.shape != (1, len(GRID), 85):
         raise ValueError(f"Unexpected YOLOX output: {rows.shape}")
     rows = rows[0]
-    scores = rows[:, 4] * rows[:, 5]
+    scores = rows[:, 4] * rows[:, 5 + class_id]
     valid = np.isfinite(rows).all(axis=1)
-    valid &= (scores >= threshold) & (np.argmax(rows[:, 5:], axis=1) == 0)
+    valid &= (scores >= threshold) & (np.argmax(rows[:, 5:], axis=1) == class_id)
     idx = np.flatnonzero(valid)
     if not idx.size:
         return []
@@ -103,7 +103,7 @@ class PersonDetector:
         self.input_name = self.session.get_inputs()[0].name
         print("Person detector providers:", self.session.get_providers())
 
-    def predict(self, frame):
+    def predict(self, frame, include_screens=False):
         import cv2
         height, width = frame.shape[:2]
         scale = min(SIZE/width, SIZE/height)
@@ -114,4 +114,27 @@ class PersonDetector:
         canvas[:h, :w] = resized
         tensor = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None])
         prediction = self.session.run(None, {self.input_name: tensor})[0]
-        return decode_people(prediction, width, height, scale)
+        people = decode_people(prediction, width, height, scale)
+
+        if not include_screens:
+            return people
+
+        screens = []
+
+        for class_id in (62, 63, 67):
+
+            candidates = decode_people(
+                prediction,
+                width,
+                height,
+                scale,
+                threshold=0.25,
+                class_id=class_id
+            )
+
+            for box in candidates:
+                if not any(_iou(box, old) > 0.5 for old in screens):
+                    screens.append(box)
+
+        return people, screens
+

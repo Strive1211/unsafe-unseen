@@ -1,4 +1,4 @@
-"""One-second delayed regional mosaic, with independent track recovery."""
+"""One-second delayed regional unified mosaic, with independent track recovery."""
 from collections import deque
 import time
 import cv2
@@ -68,18 +68,28 @@ class BroadcastBuffer:
     @staticmethod
     def censor(frame, regions):
         output = frame.copy()
+        mosaic_frame = None
         height,width = frame.shape[:2]
         for region,predicted in regions:
             x1,y1,x2,y2 = region.box
-            p = int(max(x2-x1,y2-y1)*0.15) if predicted else 0
+            p = int(max(x2-x1,y2-y1)*(0.25 if predicted else 0.10))
             x1,y1 = max(0,x1-p),max(0,y1-p)
             x2,y2 = min(width,x2+p),min(height,y2+p)
             if x1>=x2 or y1>=y2:
                 continue
-            patch = frame[y1:y2,x1:x2]
-            small = cv2.resize(patch,(2,2),interpolation=cv2.INTER_AREA)
-            output[y1:y2,x1:x2] = cv2.resize(
-                small,(x2-x1,y2-y1),interpolation=cv2.INTER_NEAREST)
+            if mosaic_frame is None:
+                block = 48
+                small = cv2.resize(
+                    frame,
+                    (max(1, width // block), max(1, height // block)),
+                    interpolation=cv2.INTER_AREA
+                )
+                mosaic_frame = cv2.resize(
+                    small, (width, height),
+                    interpolation=cv2.INTER_NEAREST
+                )
+
+            output[y1:y2,x1:x2] = mosaic_frame[y1:y2,x1:x2]
         return output
 
     def _release(self,target):
@@ -116,6 +126,61 @@ class BroadcastBuffer:
         if tracks:
             self.history.append({"gray":target["gray"],"timestamp":ts,"tracks":tracks})
 
+    def submit_frame(self, frame, timestamp):
+
+        gray = cv2.resize(
+            cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY),
+            (320, 180)
+        )
+
+        if len(self.frames) == self.frames.maxlen:
+            self.dropped += 1
+
+        self.frames.append({
+            "frame": frame.copy(),
+            "gray": gray,
+            "timestamp": timestamp,
+            "unsafe": False,
+            "error": False,
+            "tracks": {},
+            "analyzed": False
+        })
+
+    def submit_analysis(self, timestamp, regions, unsafe, error):
+
+        for entry in self.frames:
+
+            if entry["timestamp"] == timestamp:
+
+                entry["unsafe"] = unsafe
+                entry["error"] = error
+                entry["analyzed"] = True
+
+                if not error:
+                    entry["tracks"] = self.matcher.assign(
+                        regions, timestamp
+                    )
+
+                return True
+
+        return False
+
+    def release_ready(self):
+
+        cutoff = time.monotonic() - self.delay
+        released = 0
+
+        while self.frames and self.frames[0]["timestamp"] <= cutoff:
+
+            previous = self.last_output
+
+            self._release(self.frames.popleft())
+
+            if self.last_output is not previous:
+                released += 1
+
+        return self.last_output, released
+
     def push(self,frame,timestamp,unsafe,regions=(),error=False):
         gray=cv2.resize(cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY),(320,180))
         if len(self.frames)==self.frames.maxlen:
@@ -127,3 +192,5 @@ class BroadcastBuffer:
         while self.frames and self.frames[0]["timestamp"]<=cutoff:
             self._release(self.frames.popleft())
         return self.last_output
+
+
