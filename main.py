@@ -10,6 +10,7 @@ from nudenet import NudeDetector
 from broadcast_buffer import BroadcastBuffer
 from classifier import NSFWClassifier
 from tracking import Region, padded_box
+from person_detector import PersonDetector, affected_faces
 
 
 UNSAFE_CLASSES = {
@@ -22,41 +23,41 @@ DELAY = 1.0
 LOOKBACK = 0.6
 
 
-def locate(detections, width, height):
-    sensitive = []
-    faces = []
-    for d in detections:
-        kind, score = d["class"], d["score"]
+def locate(detections, frame, person_detector):
+    height, width = frame.shape[:2]
+    sensitive, sensitive_raw = [], []
+    faces, faces_raw = [], []
+
+    for detection in detections:
+        kind, score = detection["class"], detection["score"]
         if kind in UNSAFE_CLASSES:
             threshold = 0.25 if kind == "MALE_GENITALIA_EXPOSED" else 0.50
             if score >= threshold:
-                box = padded_box(d["box"], width, height)
-                if box:
+                raw_box = padded_box(detection["box"], width, height, 0)
+                box = padded_box(detection["box"], width, height)
+                if raw_box and box:
+                    sensitive_raw.append(raw_box)
                     sensitive.append(Region(kind, box))
         elif kind in {"FACE_MALE", "FACE_FEMALE"} and score >= 0.30:
-            box = padded_box(d["box"], width, height, 0.25)
-            if box:
-                faces.append((d["box"], Region("FACE", box)))
+            raw_box = padded_box(detection["box"], width, height, 0)
+            box = padded_box(detection["box"], width, height, 0.25)
+            if raw_box and box:
+                faces_raw.append(raw_box)
+                faces.append(Region("FACE", box))
 
-    if not IDENTITY_PROTECTION:
-        return sensitive, len(sensitive)
+    # Avoid third-model inference when it cannot change the output.
+    if not person_detector or not sensitive or not faces:
+        return sensitive, len(sensitive), 0, "idle"
 
-    # This is provisional spatial association, not person recognition.
-    selected = set()
-    for region in sensitive:
-        sx1,sy1,sx2,sy2 = region.box
-        sx,sy = (sx1+sx2)/2,(sy1+sy2)/2
-        candidates=[]
-        for i,(face_box,face) in enumerate(faces):
-            x,y,w,h=map(int,face_box)
-            dx,dy=abs(sx-x-w/2),sy-y-h/2
-            if dx>max(w*1.75,(sx2-sx1)*0.7) or not -h*0.3<=dy<=h*7:
-                continue
-            candidates.append((((dx*1.5)**2+dy**2)**0.5,i))
-        candidates.sort()
-        if candidates and (len(candidates)==1 or candidates[1][0]>candidates[0][0]*1.2):
-            selected.add(candidates[0][1])
-    return sensitive+[faces[i][1] for i in sorted(selected)],len(sensitive)
+    try:
+        people = person_detector.predict(frame)
+    except Exception as exc:
+        # Do not lose the existing localized censored regions if person detection fails.
+        print("Person detector error:", exc)
+        return sensitive, len(sensitive), 0, "error"
+
+    selected = affected_faces(sensitive_raw, faces_raw, people)
+    return sensitive + [faces[i] for i in selected], len(sensitive), len(selected), str(len(people))
 
 
 def main():
@@ -66,6 +67,7 @@ def main():
     detector.onnx_session.set_providers(["CUDAExecutionProvider","CPUExecutionProvider"])
     print("Detector providers:",detector.onnx_session.get_providers())
     classifier=NSFWClassifier()
+    person_detector=PersonDetector() if IDENTITY_PROTECTION else None
     camera=cv2.VideoCapture(0,cv2.CAP_DSHOW)
     camera.set(cv2.CAP_PROP_FRAME_WIDTH,1280)
     camera.set(cv2.CAP_PROP_FRAME_HEIGHT,720)
@@ -116,7 +118,7 @@ def main():
         try:
             start=time.perf_counter()
             detections=detector.detect(frame)
-            regions,count=locate(detections,frame.shape[1],frame.shape[0])
+            regions,count,face_count,people=locate(detections,frame,person_detector)
             score=classifier.predict(frame)
             latency=(time.perf_counter()-start)*1000
             unsafe=count>0 or score>=CLASSIFIER_THRESHOLD
@@ -135,9 +137,9 @@ def main():
             if not error:
                 status.configure(
                     text=f"FPS: {fps:.1f} | AI: {latency:.1f} ms | Regions: {count} | "
-                         f"NSFW: {score:.1%} | Recovered: {broadcast.recovered} | "
+                         f"Faces: {face_count} | People: {people} | NSFW: {score:.1%} | Recovered: {broadcast.recovered} | "
                          f"Unresolved: {broadcast.unresolved} | Dropped: {broadcast.dropped}",
-                    fg="#ff5555" if unsafe else "#55dd88")
+                    fg="#ff5555" if unsafe or people=="error" else "#55dd88")
         except Exception as exc:
             status.configure(text=f"Output error: {exc}",fg="#ff5555")
         root.after(1,update)
