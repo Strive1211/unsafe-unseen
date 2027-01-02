@@ -1,10 +1,12 @@
-﻿import time
+import time
 import threading
+import sys
 import queue
 from collections import deque
 import tkinter as tk
 
 import cv2
+import numpy as np
 import onnxruntime as ort
 from PIL import Image, ImageTk
 from nudenet import NudeDetector
@@ -103,6 +105,44 @@ def main():
     if not camera.isOpened():
         camera.release()
         raise RuntimeError("Camera unavailable")
+
+    virtual_cam = None
+    virtual_blank = None
+
+    if "--virtual-camera" in sys.argv:
+        try:
+            import pyvirtualcam
+
+            virtual_blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+            virtual_cam = pyvirtualcam.Camera(
+                width=1280, height=720, fps=30,
+                fmt=pyvirtualcam.PixelFormat.BGR, backend="obs"
+            )
+            virtual_cam.send(virtual_blank)
+            print("Virtual camera active:", virtual_cam.device)
+        except Exception:
+            camera.release()
+            if virtual_cam is not None:
+                virtual_cam.close()
+            raise
+
+    def send_virtual(frame=None):
+        """Publish delayed output only; use a blank frame during buffering."""
+        nonlocal virtual_cam
+        if virtual_cam is None:
+            return
+        if frame is None:
+            frame = virtual_blank
+        if frame.shape[:2] != (720, 1280):
+            frame = cv2.resize(frame, (1280, 720))
+        try:
+            virtual_cam.send(np.ascontiguousarray(frame))
+        except Exception as exc:
+            print("Virtual camera stopped:", exc)
+            try:
+                virtual_cam.close()
+            finally:
+                virtual_cam = None
 
     broadcast=BroadcastBuffer(delay=DELAY,lookback=LOOKBACK)
     root=tk.Tk()
@@ -207,6 +247,7 @@ def main():
         if not success:
 
             broadcast.clear()
+            send_virtual()
 
             raw.configure(image="", text="Camera unavailable")
             output.configure(image="", text="Camera unavailable")
@@ -253,6 +294,7 @@ def main():
             latest_report = report
 
         delayed, released = broadcast.release_ready()
+        send_virtual(delayed)
 
         display(raw, frame)
 
@@ -303,7 +345,13 @@ def main():
         stop.set()
         camera.release()
         worker.join(timeout=2)
-        root.destroy()
+        try:
+            if virtual_cam is not None:
+                send_virtual()
+                if virtual_cam is not None:
+                    virtual_cam.close()
+        finally:
+            root.destroy()
 
     root.protocol("WM_DELETE_WINDOW",close)
     update()
