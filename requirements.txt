@@ -13,3 +13,4 @@ opencv-python-headless==5.1.0.95
 packaging==26.4
 pillow==13.0.0
 protobuf==7.37.1
+pyvirtualcam==0.15.0
